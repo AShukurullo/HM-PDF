@@ -4,6 +4,7 @@ Kutubxonalar: PySide6 (oyna/interfeys) + PyMuPDF (PDF bilan ishlash)
 """
 import os
 import sys
+import threading
 from collections import OrderedDict
 
 try:
@@ -11,7 +12,8 @@ try:
 except ImportError:  # eski versiyalar
     import fitz
 
-from PySide6.QtCore import Qt, Signal, QPointF, QRectF, QTimer
+from PySide6.QtCore import (Qt, Signal, QPointF, QRectF, QTimer, QRunnable,
+                            QThreadPool)
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QIcon, QImage,
                            QKeySequence, QPainter, QPen, QPixmap, QPolygonF)
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
@@ -51,6 +53,39 @@ QPushButton:hover { background:#4a4a4a; }
 """
 
 
+def locked(fn):
+    def wrap(self, *a, **k):
+        with self.lock:
+            return fn(self, *a, **k)
+    wrap.__name__ = fn.__name__
+    return wrap
+
+
+class RenderTask(QRunnable):
+    """Sahifani fon oqimida chizadi (oyna qotib qolmasligi uchun)."""
+
+    def __init__(self, view, i, zoom, gen):
+        super().__init__()
+        self.view, self.i, self.zoom, self.gen = view, i, zoom, gen
+
+    def run(self):
+        v = self.view
+        try:
+            if v.closed or self.gen != v.gen or not v.near_visible(self.i):
+                v.pending.discard((self.i, round(self.zoom, 3)))
+                return
+            with v.lock:
+                if v.closed:
+                    return
+                pix = v.doc[self.i].get_pixmap(matrix=fitz.Matrix(self.zoom, self.zoom),
+                                               alpha=False)
+                img = QImage(pix.samples, pix.width, pix.height, pix.stride,
+                             QImage.Format_RGB888).copy()
+            v.rendered.emit(self.i, self.zoom, self.gen, img)
+        except Exception:
+            pass
+
+
 # ----------------------------------------------------------------------------
 # PDF ko'rinishi (faqat ko'rinib turgan sahifalar chiziladi -> tez va yengil)
 # ----------------------------------------------------------------------------
@@ -58,6 +93,7 @@ class PdfView(QAbstractScrollArea):
     pageChanged = Signal(int)
     zoomChanged = Signal(float)
     modified = Signal()
+    rendered = Signal(int, float, int, object)
 
     GAP = 12
     MARGIN = 16
@@ -72,6 +108,14 @@ class PdfView(QAbstractScrollArea):
         self.color = QColor("#e53935")
         self.width = 3.0
         self.cache = OrderedDict()
+        self.cache_bytes = 0
+        self.lock = threading.RLock()
+        self.pending = set()
+        self.gen = 0
+        self.closed = False
+        self.pool = QThreadPool()
+        self.pool.setMaxThreadCount(1)
+        self.rendered.connect(self._on_rendered)
         self.undo_stack = []
         self.cur = 0
         self.hits = []
@@ -90,8 +134,9 @@ class PdfView(QAbstractScrollArea):
     def relayout(self):
         self.sizes, self.offs = [], []
         y = self.MARGIN
-        for i in range(len(self.doc)):
-            r = self.doc[i].rect
+        with self.lock:
+            rects = [self.doc[i].rect for i in range(len(self.doc))]
+        for r in rects:
             w, h = r.width * self.zoom, r.height * self.zoom
             self.sizes.append((w, h))
             self.offs.append(y)
@@ -118,22 +163,64 @@ class PdfView(QAbstractScrollArea):
         return (avail - self.sizes[i][0]) / 2 - self.horizontalScrollBar().value()
 
     # ---- chizish ---------------------------------------------------------
+    def near_visible(self, i, margin=1):
+        v = self.verticalScrollBar().value()
+        vh = self.viewport().height()
+        top = self.offs[i]
+        return top + self.sizes[i][1] >= v - margin * vh and top <= v + vh * (1 + margin)
+
     def render(self, i):
-        key = (i, round(self.zoom, 3))
+        """Tayyor rasm bo'lsa qaytaradi, bo'lmasa fonda chizishni boshlaydi."""
+        z = round(self.zoom, 3)
+        key = (i, z)
         if key in self.cache:
             self.cache.move_to_end(key)
             return self.cache[key]
-        pix = self.doc[i].get_pixmap(matrix=fitz.Matrix(self.zoom, self.zoom), alpha=False)
-        img = QImage(pix.samples, pix.width, pix.height, pix.stride,
-                     QImage.Format_RGB888).copy()
-        self.cache[key] = img
-        while len(self.cache) > 14:
-            self.cache.popitem(last=False)
-        return img
+        if (i, z) not in self.pending:
+            self.pending.add((i, z))
+            self.pool.start(RenderTask(self, i, self.zoom, self.gen))
+        # vaqtincha: boshqa zoomdagi eski rasm (bo'lsa)
+        for k in reversed(self.cache):
+            if k[0] == i:
+                return self.cache[k]
+        return None
+
+    def _on_rendered(self, i, zoom, gen, img):
+        key = (i, round(zoom, 3))
+        self.pending.discard(key)
+        if gen != self.gen:
+            return
+        if key not in self.cache:
+            self.cache[key] = img
+            self.cache_bytes += img.sizeInBytes()
+        while self.cache_bytes > 220 * 1024 * 1024 and len(self.cache) > 4:
+            _, old = self.cache.popitem(last=False)
+            self.cache_bytes -= old.sizeInBytes()
+        self.viewport().update()
+
+    def clear_cache(self):
+        self.gen += 1
+        self.cache.clear()
+        self.cache_bytes = 0
+        self.pending.clear()
+
+    def shutdown(self):
+        self.closed = True
+        self.gen += 1
+        self.pool.clear()
+        self.pool.waitForDone(3000)
+        with self.lock:
+            try:
+                self.doc.close()
+            except Exception:
+                pass
 
     def invalidate(self, pn):
         for k in [k for k in self.cache if k[0] == pn]:
+            self.cache_bytes -= self.cache[k].sizeInBytes()
             del self.cache[k]
+        self.gen += 1  # eski fon vazifalari natijasi tashlab yuboriladi
+        self.pending.clear()
 
     def paintEvent(self, e):
         p = QPainter(self.viewport())
@@ -148,7 +235,11 @@ class PdfView(QAbstractScrollArea):
             if top > vh:
                 break
             x = self.page_x(i)
-            p.drawImage(QRectF(x, top, w, h), self.render(i))
+            img = self.render(i)
+            if img is not None:
+                p.drawImage(QRectF(x, top, w, h), img)
+            else:
+                p.fillRect(QRectF(x, top, w, h), QColor("white"))
             # qidiruv natijalari
             for k, (pn, r) in enumerate(self.hits):
                 if pn == i:
@@ -171,6 +262,17 @@ class PdfView(QAbstractScrollArea):
                 p.setPen(QPen(QColor(255, 193, 7), 1))
                 p.drawRect(r)
         p.end()
+        self._prefetch()
+
+    def _prefetch(self):
+        n = self.page_at()
+        for j in (n + 1, n + 2, n - 1):
+            if 0 <= j < len(self.doc) and self.near_visible(j, 0.5):
+                z = round(self.zoom, 3)
+                if (j, z) not in self.cache and (j, z) not in self.pending \
+                        and len(self.pending) < 4:
+                    self.pending.add((j, z))
+                    self.pool.start(RenderTask(self, j, self.zoom, self.gen))
 
     # ---- joriy sahifa / aylantirish --------------------------------------
     def _on_scroll(self, v):
@@ -204,7 +306,7 @@ class PdfView(QAbstractScrollArea):
         n = self.cur
         frac = (self.verticalScrollBar().value() - self.offs[n]) / max(1, self.sizes[n][1])
         self.zoom = z
-        self.cache.clear()
+        self.clear_cache()
         self.relayout()
         self.verticalScrollBar().setValue(int(self.offs[n] + frac * self.sizes[n][1]))
         self.zoomChanged.emit(self.zoom)
@@ -306,6 +408,7 @@ class PdfView(QAbstractScrollArea):
     def _rgb(self):
         return (self.color.redF(), self.color.greenF(), self.color.blueF())
 
+    @locked
     def _commit_stroke(self):
         i, pts = self._stroke_page, self._stroke
         self._stroke_page, self._stroke = None, []
@@ -321,6 +424,7 @@ class PdfView(QAbstractScrollArea):
         self.undo_stack.append((i, a.xref))
         self._changed(i)
 
+    @locked
     def _commit_highlight(self):
         i, a, b = self._drag_page, self._drag_a, self._drag_b
         self._drag_page = self._drag_a = self._drag_b = None
@@ -350,17 +454,19 @@ class PdfView(QAbstractScrollArea):
         except Exception:
             w = max(len(l) for l in lines) * fs * 0.6 + 14
         h = fs * 1.35 * len(lines) + 10
-        page = self.doc[i]
-        rect = (fitz.Rect(pt.x, pt.y, pt.x + w, pt.y + h)) * page.derotation_matrix
-        rect.normalize()
-        a = page.add_freetext_annot(rect, text, fontsize=fs, fontname="helv",
-                                    text_color=self._rgb())
+        with self.lock:
+            page = self.doc[i]
+            rect = (fitz.Rect(pt.x, pt.y, pt.x + w, pt.y + h)) * page.derotation_matrix
+            rect.normalize()
+            a = page.add_freetext_annot(rect, text, fontsize=fs, fontname="helv",
+                                        text_color=self._rgb())
         if a is None:
             QMessageBox.warning(self, APP_NAME, "Matnni bu yerga joylab bo'lmadi.")
             return
         self.undo_stack.append((i, a.xref))
         self._changed(i)
 
+    @locked
     def _erase(self, i, pt):
         page = self.doc[i]
         p = pt * page.derotation_matrix
@@ -380,6 +486,7 @@ class PdfView(QAbstractScrollArea):
                 self._changed(i)
                 return
 
+    @locked
     def undo(self):
         while self.undo_stack:
             pn, xref = self.undo_stack.pop()
@@ -390,16 +497,18 @@ class PdfView(QAbstractScrollArea):
                     self._changed(pn)
                     return
 
+    @locked
     def rotate(self):
         for p in self.doc:
             p.set_rotation((p.rotation + 90) % 360)
-        self.cache.clear()
+        self.clear_cache()
         self.hits, self.hit_idx = [], -1
         self.dirty = True
         self.relayout()
         self.modified.emit()
 
     # ---- qidiruv ---------------------------------------------------------------
+    @locked
     def search(self, text):
         self.hits, self.hit_idx = [], -1
         if text:
@@ -427,7 +536,8 @@ class PdfView(QAbstractScrollArea):
         if not path:
             return False
         try:
-            self.doc.save(path, deflate=True, encryption=fitz.PDF_ENCRYPT_KEEP)
+            with self.lock:
+                self.doc.save(path, deflate=True, encryption=fitz.PDF_ENCRYPT_KEEP)
         except Exception as ex:
             QMessageBox.critical(self, APP_NAME, f"Saqlab bo'lmadi:\n{ex}")
             return False
@@ -473,7 +583,7 @@ class Pane(QTabWidget):
         v = self.widget(i)
         if self.win.confirm_close(v):
             self.removeTab(i)
-            v.doc.close()
+            v.shutdown()
             v.deleteLater()
             self.win.sync()
 
